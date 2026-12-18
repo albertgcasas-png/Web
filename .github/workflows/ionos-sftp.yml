@@ -30,7 +30,7 @@ jobs:
       - name: Verify connection or publish selected files
         env:
           IONOS_CONFIG: ${{ secrets.IONOS_SFTP_CONFIG }}
-          OPERATION: ${{ inputs.operation || (github.event.head_commit.message == 'AG: first read-only SFTP test' && 'check') || 'publish' }}
+          OPERATION: ${{ inputs.operation || (github.event.head_commit.message == 'AG: publish verified release' && 'publish') || 'check' }}
         run: |
           python - <<'PY'
           import base64, hashlib, json, os, posixpath, re, secrets, socket, stat

@@ -1,0 +1,152 @@
+name: AG Consulting - IONOS SFTP
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "check: comprovar connexio; publish: publicar un paquet preparat"
+        required: true
+        default: check
+        type: choice
+        options: [check, publish]
+  push:
+    branches: [main]
+    paths: ['deploy/release.json']
+permissions:
+  contents: read
+concurrency:
+  group: ag-ionos-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install SFTP client
+        run: python -m pip install --disable-pip-version-check 'paramiko>=3.5,<5'
+      - name: Verify connection or publish selected files
+        env:
+          IONOS_CONFIG: ${{ secrets.IONOS_SFTP_CONFIG }}
+          OPERATION: ${{ inputs.operation || 'publish' }}
+        run: |
+          python - <<'PY'
+          import base64, hashlib, json, os, posixpath, re, secrets, socket, stat
+          from pathlib import Path, PurePosixPath
+          import paramiko
+
+          raw = os.environ.get("IONOS_CONFIG", "")
+          if not raw:
+              raise SystemExit("Falta el secret IONOS_SFTP_CONFIG. No s'ha contactat el servidor.")
+          cfg = json.loads(raw)
+          host, user, password, root, fingerprint = (cfg[k] for k in ("host", "username", "password", "root", "fingerprint"))
+          if not all(isinstance(v, str) and v for v in (host,user,password,root,fingerprint)):
+              raise SystemExit("Configuracio incompleta")
+          if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", fingerprint):
+              raise SystemExit("Cal la petjada SSH SHA256 verificada amb IONOS.")
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          def read_remote(sftp, path):
+              try:
+                  info = sftp.lstat(path)
+              except FileNotFoundError:
+                  return None
+              if not stat.S_ISREG(info.st_mode):
+                  raise RuntimeError("La destinacio no es un fitxer regular.")
+              if info.st_size > 20 * 1024 * 1024:
+                  raise RuntimeError("Fitxer massa gran per a aquest desplegament.")
+              with sftp.open(path, "rb") as f:
+                  return f.read()
+          def atomic_write(sftp, path, data):
+              temp = path + ".ag-tmp-" + secrets.token_hex(8)
+              try:
+                  with sftp.open(temp, "wb") as f:
+                      f.write(data)
+                  if read_remote(sftp,temp) != data:
+                      raise RuntimeError("Error de verificacio abans de publicar.")
+                  try:
+                      mode = stat.S_IMODE(sftp.lstat(path).st_mode)
+                  except FileNotFoundError:
+                      mode = 0o644
+                  sftp.chmod(temp,mode)
+                  sftp.posix_rename(temp,path)
+              finally:
+                  try:
+                      sftp.remove(temp)
+                  except FileNotFoundError:
+                      pass
+          transport = paramiko.Transport(socket.create_connection((host,22),timeout=15))
+          transport.banner_timeout = 15
+          transport.auth_timeout = 15
+          try:
+              transport.start_client(timeout=15)
+              key = transport.get_remote_server_key()
+              actual = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+              if not secrets.compare_digest(actual, fingerprint):
+                  raise SystemExit("Petjada SSH no coincideix. Connexio aturada abans d'autenticar.")
+              transport.auth_password(user,password)
+              with paramiko.SFTPClient.from_transport(transport) as sftp:
+                  sftp.get_channel().settimeout(30)
+                  sftp.chdir(root)
+                  for name in ("index.html","es/index.html","en/index.html"):
+                      if read_remote(sftp,name) is None:
+                          raise SystemExit("No s'han trobat les tres portades al directori configurat.")
+                  print("Connexio SFTP i tres portades verificades.")
+                  if os.environ["OPERATION"] == "check":
+                      print("Mode comprovacio: cap fitxer modificat.")
+                      raise SystemExit(0)
+
+                  manifest = json.loads(Path("deploy/release.json").read_text())
+                  if manifest.get("confirm") != "AG-IONOS-PUBLISH":
+                      raise SystemExit("Falta confirmacio explicita del paquet.")
+                  entries = manifest["files"]
+                  if not isinstance(entries,list) or not 1 <= len(entries) <= 12:
+                      raise SystemExit("Paquet buit o massa gran.")
+                  allowed = {"index.html","es/index.html","en/index.html","ag-landing-fit.js"}
+                  prepared, seen = [], set()
+                  for entry in entries:
+                      path = entry["path"]
+                      if path not in allowed or path in seen:
+                          raise SystemExit("Fitxer no autoritzat o duplicat.")
+                      seen.add(path)
+                      data = Path("deploy/files",path).read_bytes()
+                      if digest(data) != entry["sha256"]:
+                          raise SystemExit("El fitxer local no coincideix amb el manifest.")
+                      # Do not follow symlinked destination directories.
+                      parent = str(PurePosixPath(path).parent)
+                      if parent != "." and not stat.S_ISDIR(sftp.lstat(parent).st_mode):
+                          raise SystemExit("Directori de destinacio no valid.")
+                      old = read_remote(sftp,path)
+                      if (digest(old) if old is not None else None) != entry["previous_sha256"]:
+                          raise SystemExit("El servidor ha canviat: no es publica res.")
+                      prepared.append((path,old,data))
+                  # Script first, then HTML. Every original is held for rollback.
+                  prepared.sort(key=lambda t: (t[0].endswith(".html"),t[0]))
+                  changed = []
+                  try:
+                      for path,old,data in prepared:
+                          if read_remote(sftp,path) != old:
+                              raise RuntimeError("Canvi concurrent detectat.")
+                          atomic_write(sftp,path,data)
+                          changed.append((path,old))
+                          if read_remote(sftp,path) != data:
+                              raise RuntimeError("Verificacio final fallida.")
+                  except Exception:
+                      failures = []
+                      for path,old in reversed(changed):
+                          try:
+                              if old is None:
+                                  sftp.remove(path)
+                              else:
+                                  atomic_write(sftp,path,old)
+                          except Exception:
+                              failures.append(path)
+                      if failures:
+                          print("ATENCIO: reversio incompleta. Revisio manual necessaria.")
+                      raise
+                  print("Fitxers publicats i verificats per SFTP:", len(changed))
+          finally:
+              transport.close()
+          PY

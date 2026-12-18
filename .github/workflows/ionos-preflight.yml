@@ -1,0 +1,23 @@
+name: AG - Preflight SFTP
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/ionos-preflight.yml'
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check secure configuration
+        env:
+          IONOS_CONFIG: ${{ secrets.IONOS_SFTP_CONFIG }}
+        run: |
+          if [ -z "$IONOS_CONFIG" ]; then
+            echo "Missing IONOS_SFTP_CONFIG; no server access attempted."
+            exit 1
+          fi
+          echo "SFTP configuration is present; no credentials printed."

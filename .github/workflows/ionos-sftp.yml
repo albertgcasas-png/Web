@@ -10,7 +10,7 @@ on:
         options: [check, publish]
   push:
     branches: [main]
-    paths: ['deploy/release.json']
+    paths: ['deploy/release.json', '.github/workflows/ionos-sftp.yml']
 permissions:
   contents: read
 concurrency:
@@ -30,7 +30,7 @@ jobs:
       - name: Verify connection or publish selected files
         env:
           IONOS_CONFIG: ${{ secrets.IONOS_SFTP_CONFIG }}
-          OPERATION: ${{ inputs.operation || 'publish' }}
+          OPERATION: ${{ inputs.operation || (github.event.head_commit.message == 'AG: first read-only SFTP test' && 'check') || 'publish' }}
         run: |
           python - <<'PY'
           import base64, hashlib, json, os, posixpath, re, secrets, socket, stat
